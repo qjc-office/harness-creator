@@ -213,6 +213,77 @@ def test_call_started_fields_are_not_read(tmp_path, rec):
     assert (r.records, r.unknown) == (3, 0) and _calls(r) == [("Bash", "pytest -q")]
     assert [e.text for e in r.events if e.kind == "user_msg"] == ["다음"]
 
+# --- user 레코드의 배열 content: 직접 text 블록은 사람 발화다(이미지를 붙인 발화는 문자열이 아니라 배열로 적힌다) ---
+def _user(content, **extra):
+    return {**BASE, "type": "user", "message": {"role": "user", "content": content}, **extra}
+
+def _t(text):
+    return {"type": "text", "text": text}
+
+def _msgs(r):
+    return [e.text for e in r.events if e.kind == "user_msg"]
+
+_IMG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+_ERR = {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [_t("Exit code 1: boom")]}
+_OK = {"type": "tool_result", "tool_use_id": "t1", "content": [_t("도구가 돌려준 글")]}
+
+def test_text_block_array_reads_like_string_content(tmp_path):
+    # 검토 재현 입력: 같은 문장이 문자열이면 user_msg 1건이고 text 블록 배열이면 0건이었다
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    _w(a, [_user("다시는 지우지 마")])
+    _w(b, [_user([_t("다시는 지우지 마")])])
+    ra, rb = parse(a), parse(b)
+    assert _msgs(ra) == _msgs(rb) == ["다시는 지우지 마"]
+    assert (rb.records, rb.unknown, rb.malformed, len(rb.events)) == (1, 0, 0, 1)
+
+@pytest.mark.parametrize("content,want", [
+    ([_IMG, _t("이 화면처럼 고쳐줘")], ["이 화면처럼 고쳐줘"]),
+    ([_t("이 화면처럼 고쳐줘"), _IMG, _IMG], ["이 화면처럼 고쳐줘"]),
+    # 블록마다 한 건: 앞 블록이 끼워 넣은 맥락이어도 뒤의 사람 발화가 묻히지 않는다(걸러 내기는 탐지 쪽 is_non_user 가 한다)
+    ([_t("<ide_opened_file>a.py</ide_opened_file>"), _t("이 파일 고쳐줘")],
+     ["<ide_opened_file>a.py</ide_opened_file>", "이 파일 고쳐줘"]),
+    ([_t(""), _t("  \n"), _IMG], []),
+    ([{"type": "text"}, {"type": "text", "text": 7}, {"type": "text", "text": None}, "글", 3, None], []),
+], ids=["image_then_text", "text_then_images", "two_text_blocks", "blank_text", "odd_blocks"])
+def test_array_text_blocks_become_user_msgs(tmp_path, content, want):
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_user(content)])
+    r = parse(p)
+    assert _msgs(r) == want and len(r.events) == len(want) and r.unknown == 0
+
+@pytest.mark.parametrize("marker", ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
+def test_interrupt_marker_block_is_not_a_user_msg(tmp_path, marker):
+    # CLI 가 적는 중단 표지는 사람 발화가 아니다. 세션마다 같은 글이라 내보내면 반복 지시로 묶인다
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_user([_t(marker)]), _user([_ERR, _t(marker)]), _user([_t(marker), _t("그건 하지 마")])])
+    r = parse(p)
+    assert _msgs(r) == ["그건 하지 마"] and [e.kind for e in r.events] == ["tool_error", "user_msg"]
+
+def test_tool_result_only_array_is_unchanged(tmp_path):
+    # 도구 결과만 든 배열: user_msg 0건, 오류는 지금처럼 tool_error 1건(도구 이름·서명 포함)
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_use("t1"), _user([_OK]), _user([_ERR])])
+    r = parse(p)
+    assert _msgs(r) == [] and [(e.kind, e.tool) for e in r.events] == [("tool_call", "Bash"), ("tool_error", "Bash")]
+    err = r.events[-1]
+    assert err.text == "Exit code 1: boom" and len(err.error_sig) == 12
+
+def test_text_beside_tool_result_is_user_msg_but_inner_text_is_not(tmp_path):
+    # 도구 결과와 한 배열에 든 직접 text 블록도 낸다(블록 순서대로). tool_result 안쪽 글은 사람 발화가 아니다
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_user([_OK, _t("그 명령 말고 다른 걸로 해")]), _user([_t("먼저 적은 말"), _ERR])])
+    r = parse(p)
+    assert [(e.kind, e.text) for e in r.events] == [("user_msg", "그 명령 말고 다른 걸로 해"),
+                                                    ("user_msg", "먼저 적은 말"), ("tool_error", "Exit code 1: boom")]
+
+@pytest.mark.parametrize("flag", ["isMeta", "isSidechain"])
+def test_meta_and_sidechain_array_text_skipped(tmp_path, flag):
+    # 문자열 경로와 같은 제외 조건. 도구 오류는 지금처럼 그대로 낸다
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_user([_t("스킬 본문이나 서브에이전트 지시")], **{flag: True}), _user([_ERR, _t("딸린 글")], **{flag: True})])
+    r = parse(p)
+    assert _msgs(r) == [] and [e.kind for e in r.events] == ["tool_error"]
+
 # --- 깨진 줄은 조용히 버리지 않고 센다 ---
 def _mixed(p, bad, tail=""):
     good = [{**BASE, "type": "user", "message": {"role": "user", "content": "첫째"}},

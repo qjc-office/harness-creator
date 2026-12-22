@@ -340,6 +340,23 @@ def test_call_started_without_tool_use_is_not_a_tool_call(cache, src, tmp_path, 
     assert calls == ["cmd-s1-a", "cmd-s2-a"]
     assert context == ["Bash: cmd-s2-a", "Bash: cmd-s1-a"]
 
+# --- 배열 꼴로 적힌 정정 발화(text 블록, 이미지 혼합)도 수집 → 이벤트 읽기 → 정정 탐지까지 이어진다 ---
+def test_array_form_correction_becomes_a_signal(cache, src, tmp_path):
+    from datetime import datetime, timezone
+    from hc.config import load_config
+    from hc.detect import detect_corrections, load_events
+    now = datetime(2026, 10, 3, tzinfo=timezone.utc).timestamp()
+    said = {"type": "text", "text": "다시는 지우지 마"}
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    for sid, day, blocks in (("s1", "01", [said]), ("s2", "02", [image, said])):
+        fix = {**_u(blocks, sid), "timestamp": f"2026-10-{day}T00:00:03Z"}
+        _cc(tmp_path / "cc", f"{sid}.jsonl", [_call(sid, day, 0, "a"), fix])
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor(), now=now)
+    assert (st.records, st.unknown, st.malformed, st.events["claude"]) == (4, 0, 0, 4)
+    sigs = detect_corrections(load_events(7, now), load_config())
+    assert [(s.type, s.sessions, s.count, s.samples) for s in sigs] == [("correction", ["s1", "s2"], 2, ["다시는 지우지 마"])]
+    assert sigs[0].context == ["Bash: cmd-s2-a", "Bash: cmd-s1-a"]
+
 # --- 도구 이름(tool)도 같은 가림기를 거친다 ---
 _GHP = "ghp_" + "Zx9" * 8   # 테스트용 가짜 토큰
 
