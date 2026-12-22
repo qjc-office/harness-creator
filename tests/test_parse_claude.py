@@ -100,6 +100,8 @@ NO_SIGNAL_RECORDS = {
     "derived-from": {**_SID, "type": "derived-from", "v": 1, "sessions": ["s0"]},
     "session-owner": {**_SID, "type": "session-owner", "accountUuid": "a-1"},
     "tools-used": {**_SID, "type": "tools-used", "tools": ["Bash", "Read"]},
+    "call-started": {**_SID, "type": "call-started", "timestamp": "2026-12-01T00:00:01Z", "toolUseId": "t1", "name": "Bash",
+                     "input": {"command": "pytest -q"}, "promptUuid": "p1", "lastRowUuid": "r1"},
 }
 
 @pytest.mark.parametrize("name", sorted(NO_SIGNAL_RECORDS))
@@ -140,10 +142,10 @@ def test_non_string_type_stays_unknown(tmp_path, t):
     r = parse(p)
     assert r.records == 2 and r.unknown == 2 and r.events == []
 
-# --- call-started: 도구 호출 시작 표지. 같은 호출이 assistant tool_use 로도 남는다 ---
-def _started(tid="t1", name="Bash", inp=None, **extra):
-    return {**_SID, "type": "call-started", "timestamp": "2026-12-01T00:00:01Z", "toolUseId": tid, "name": name,
-            "input": {"command": "pytest -q"} if inp is None else inp, "promptUuid": "p1", "lastRowUuid": "r1", **extra}
+# --- call-started: 도구 호출 시작 표지. 같은 호출이 assistant tool_use 로 남으므로 읽지 않는다(tool_call 은 그쪽에서만) ---
+def _started(tid="t1", name="Bash", inp=None):
+    return {**NO_SIGNAL_RECORDS["call-started"], "toolUseId": tid, "name": name,
+            "input": {"command": "pytest -q"} if inp is None else inp}
 
 def _use(tid="t1", name="Bash"):
     return {**BASE, "type": "assistant", "message": {"content": [
@@ -160,27 +162,33 @@ def test_call_started_does_not_double_count_assistant_tool_use(tmp_path, order):
     assert r.unknown == 0 and _calls(r) == [("Bash", "pytest -q")]
     assert r.events[0].cwd == "/w"            # 남는 것은 assistant 레코드 쪽 이벤트다(기존 동작 그대로)
 
-def test_call_started_alone_becomes_tool_call(tmp_path):
+@pytest.mark.parametrize("order", ["use_first", "started_first"])
+def test_call_pair_split_by_cursor_is_one_tool_call(tmp_path, order):
+    # 증분 수집의 커서가 한 쌍 사이에 걸린 경우: 두 번에 나눠 읽어도 호출은 한 번만 남는다
     p = tmp_path / "s1.jsonl"
-    _w(p, [_started("t7", "Read", {"file_path": "/w/a.py"}), _use("t8")])
+    first, second = (_use(), _started()) if order == "use_first" else (_started(), _use())
+    _w(p, [first])
+    r1 = parse(p)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(second) + "\n")
+    r2 = parse(p, start=r1.end)
+    assert _calls(r1) + _calls(r2) == [("Bash", "pytest -q")] and (r1.unknown, r2.unknown) == (0, 0)
+
+def test_call_started_alone_is_not_a_tool_call(tmp_path):
+    # 정해 둔 동작: assistant tool_use 가 없는 시작 표지는 tool_call 이 되지 않는다(여러 번 적혀도 같다)
+    p = tmp_path / "s1.jsonl"
+    _w(p, [_started("t7", "Read", {"file_path": "/w/a.py"}), _started("t7", "Read", {"file_path": "/w/a.py"}), _use("t8")])
     r = parse(p)
-    assert r.unknown == 0 and sorted(_calls(r)) == [("Bash", "pytest -q"), ("Read", "/w/a.py")]
-    ev = [e for e in r.events if e.tool == "Read"][0]
-    assert (ev.surface, ev.session_id, ev.ts) == ("claude", "s1", "2026-12-01T00:00:01Z")
+    assert (r.records, r.unknown) == (3, 0) and _calls(r) == [("Bash", "pytest -q")]
 
-def test_call_started_repeated_id_emitted_once(tmp_path):
-    p = tmp_path / "s1.jsonl"
-    _w(p, [_started("t7"), _started("t7")])
-    assert _calls(parse(p)) == [("Bash", "pytest -q")]
-
-def test_call_started_names_tool_for_later_error(tmp_path):
-    # assistant 레코드가 이번에 읽은 범위에 없어도 오류에 도구 이름이 붙는다
+def test_call_started_does_not_name_tool_for_error(tmp_path):
+    # 도구 이름 대응도 assistant tool_use 에서만 채운다(0.1.2 와 같다): 그 레코드가 읽은 범위에 없으면 이름은 빈 값
     p = tmp_path / "s1.jsonl"
     _w(p, [_started("t7"),
            {**BASE, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t7", "is_error": True,
                                                             "content": "Exit code 127: command not found"}]}}])
     err = [e for e in parse(p).events if e.kind == "tool_error"]
-    assert len(err) == 1 and err[0].tool == "Bash"
+    assert len(err) == 1 and err[0].tool == ""
 
 def test_call_started_does_not_rename_assistant_tool(tmp_path):
     p = tmp_path / "s1.jsonl"
@@ -191,27 +199,19 @@ def test_call_started_does_not_rename_assistant_tool(tmp_path):
     assert [e.tool for e in r.events if e.kind == "tool_error"] == ["Bash"] and _calls(r) == [("Bash", "pytest -q")]
 
 @pytest.mark.parametrize("rec", [
-    _started(None), _started(""), _started(7), _started(["t1"]),        # id 가 없거나 문자열이 아님: 겹침을 못 가린다
-    _started("t7", None), _started("t7", ""), _started("t7", {"n": 1}),  # 이름이 없거나 문자열이 아님
-], ids=["id_none", "id_empty", "id_int", "id_list", "name_none", "name_empty", "name_dict"])
-def test_call_started_without_usable_id_or_name_counts_as_unknown(tmp_path, rec):
-    # 이름은 같아도 읽을 수 없는 꼴이면 조용히 버리지 않고 모르는 레코드로 센다(형식이 바뀌면 비율 경고로 드러난다)
+    _started(None), _started(""), _started(7), _started(["t1"]),
+    _started("t7", None), _started("t7", ""), _started("t7", {"n": 1}),
+    _started("t7", "Bash", "pytest -q"), _started("t7", "Bash", ["a"]), _started("t7", "Bash", 3), _started("t7", "Bash", {}),
+    {k: v for k, v in _started("t7").items() if k != "input"},
+], ids=["id_none", "id_empty", "id_int", "id_list", "name_none", "name_empty", "name_dict",
+        "input_str", "input_list", "input_int", "input_empty", "input_missing"])
+def test_call_started_fields_are_not_read(tmp_path, rec):
+    # 어느 칸도 읽지 않으므로 칸이 비거나 자료형이 달라도 같다: 모르는 레코드로 세지 않고 파일의 나머지를 깨지 않는다
     p = tmp_path / "s1.jsonl"
-    _w(p, [rec, _use("t9")])
+    _w(p, [rec, _use("t9"), {**BASE, "type": "user", "message": {"role": "user", "content": "다음"}}])
     r = parse(p)
-    assert (r.records, r.unknown) == (2, 1) and _calls(r) == [("Bash", "pytest -q")]
-
-@pytest.mark.parametrize("inp", ["pytest -q", ["a"], 3, None, {}], ids=["str", "list", "int", "missing", "empty"])
-def test_call_started_odd_input_does_not_break_the_file(tmp_path, inp):
-    p = tmp_path / "s1.jsonl"
-    rec = _started("t7", "Bash", {})
-    if inp is None:
-        del rec["input"]
-    else:
-        rec["input"] = inp
-    _w(p, [rec, {**BASE, "type": "user", "message": {"role": "user", "content": "다음"}}])
-    r = parse(p)
-    assert r.unknown == 0 and _calls(r) == [("Bash", "")] and [e.text for e in r.events if e.kind == "user_msg"] == ["다음"]
+    assert (r.records, r.unknown) == (3, 0) and _calls(r) == [("Bash", "pytest -q")]
+    assert [e.text for e in r.events if e.kind == "user_msg"] == ["다음"]
 
 # --- 깨진 줄은 조용히 버리지 않고 센다 ---
 def _mixed(p, bad, tail=""):

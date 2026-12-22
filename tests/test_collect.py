@@ -292,6 +292,54 @@ def test_truly_unknown_records_still_make_run_incomplete(cache, src, tmp_path):
     assert (st.records, st.unknown) == (32, 2)
     assert _stats_check(cache) == (3, "unknown record ratio 6.2%")
 
+# --- call-started 는 읽지 않는다: 수집 커서가 assistant tool_use 와 그 시작 표지 사이에 걸려도 호출당 tool_call 1건 ---
+def _call(sid, day, sec, tid, started=False):
+    ts, cmd = f"2026-10-{day}T00:00:0{sec}Z", f"cmd-{sid}-{tid}"
+    if started:
+        return {"type": "call-started", "sessionId": sid, "timestamp": ts, "toolUseId": f"{sid}-{tid}", "name": "Bash",
+                "input": {"command": cmd}}
+    return {"type": "assistant", "sessionId": sid, "timestamp": ts, "cwd": "/w", "message": {"content": [
+        {"type": "tool_use", "id": f"{sid}-{tid}", "name": "Bash", "input": {"command": cmd}}]}}
+
+def _corrected_session(sid, day, order):
+    """호출 a, 호출 b, 정정 발화. order 는 b 의 두 레코드(assistant tool_use·call-started)가 적힌 순서다."""
+    b = {"use_first": [_call(sid, day, 1, "b"), _call(sid, day, 2, "b", started=True)],
+         "started_first": [_call(sid, day, 1, "b", started=True), _call(sid, day, 2, "b")],
+         "started_only": [_call(sid, day, 1, "b", started=True)]}[order]
+    fix = {**_u("다시는 지우지 마", sid), "timestamp": f"2026-10-{day}T00:00:03Z"}
+    return [_call(sid, day, 0, "a")] + b + [fix]
+
+def _collect_then_detect(cache, src, tmp_path, order, split):
+    """두 세션(정정 신호 문턱)을 수집해 (tool_call 요약, 정정 신호의 직전 맥락)을 낸다.
+    split 이면 레코드 둘(호출 a 와 b 의 첫 레코드)까지 먼저 수집하고, 나머지를 덧붙여 한 번 더 수집한다."""
+    from datetime import datetime, timezone
+    from hc.config import load_config
+    from hc.detect import detect_corrections, load_events
+    now = datetime(2026, 10, 3, tzinfo=timezone.utc).timestamp()
+    sessions = {sid: _corrected_session(sid, day, order) for sid, day in (("s1", "01"), ("s2", "02"))}
+    done = 0
+    for cut in ([2, None] if split else [None]):
+        for sid, recs in sessions.items():
+            _cc(tmp_path / "cc", f"{sid}.jsonl", recs[done:cut])
+        collect(7, include_codex=True, sources=src, redactor=FakeRedactor(), now=now)
+        done = cut
+    events = load_events(7, now)
+    return sorted(e.text for e in events if e.kind == "tool_call"), detect_corrections(events, load_config())[0].context
+
+@pytest.mark.parametrize("split", [True, False], ids=["two_collects", "one_collect"])
+@pytest.mark.parametrize("order", ["use_first", "started_first"])
+def test_call_pair_is_one_tool_call_and_keeps_correction_context(cache, src, tmp_path, order, split):
+    calls, context = _collect_then_detect(cache, src, tmp_path, order, split)
+    assert context == ["Bash: cmd-s2-b", "Bash: cmd-s2-a", "Bash: cmd-s1-b"]          # 정정 직전 두 호출은 a·b 다
+    assert calls == ["cmd-s1-a", "cmd-s1-b", "cmd-s2-a", "cmd-s2-b"]                 # 호출당 1건
+
+@pytest.mark.parametrize("split", [True, False], ids=["two_collects", "one_collect"])
+def test_call_started_without_tool_use_is_not_a_tool_call(cache, src, tmp_path, split):
+    # 정해 둔 동작: assistant tool_use 가 끝내 없는 시작 표지는 tool_call 이 되지 않는다(맥락에도 없다)
+    calls, context = _collect_then_detect(cache, src, tmp_path, "started_only", split)
+    assert calls == ["cmd-s1-a", "cmd-s2-a"]
+    assert context == ["Bash: cmd-s2-a", "Bash: cmd-s1-a"]
+
 # --- 도구 이름(tool)도 같은 가림기를 거친다 ---
 _GHP = "ghp_" + "Zx9" * 8   # 테스트용 가짜 토큰
 
