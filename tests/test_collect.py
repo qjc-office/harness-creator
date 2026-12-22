@@ -262,6 +262,101 @@ def test_malformed_summed_across_files(cache, src, tmp_path):
             fh.write("{bad\n[]\n")
     assert collect(7, include_codex=True, sources=src, redactor=FakeRedactor()).malformed == 4
 
+# --- CLI 요청·흐름 기록은 모르는 레코드 비율에 들지 않는다. 진짜 모르는 꼴은 러너 판정(stats-check)에서 계속 불완전이다 ---
+_REQ_TYPES = ("api-request", "api-request-blob", "api-request-route", "api-request-shape", "data-flow-records",
+              "data-flow-incomplete", "derived-from", "session-owner", "tools-used")
+
+def _stats_check(cache):
+    import pathlib, subprocess, sys
+    cli = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "cli.py"
+    r = subprocess.run([sys.executable, str(cli), "stats-check"], capture_output=True, text=True,
+                       env={"HC_DATA_DIR": str(cache), "PATH": "/usr/bin:/bin", "HOME": str(cache.parent)})
+    return r.returncode, r.stdout.strip()
+
+def _session_with_request_log(extra):
+    started = {"type": "call-started", "sessionId": "s1", "timestamp": "t", "toolUseId": "a", "name": "Bash",
+               "input": {"command": "x"}}
+    return ([_u("a"), _tool_use("a", "Bash"), started]
+            + [{"type": t, "sessionId": "s1"} for t in _REQ_TYPES] * 3 + extra)
+
+def test_request_log_records_keep_run_complete(cache, src, tmp_path):
+    _cc(tmp_path / "cc", "s1.jsonl", _session_with_request_log([]))
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor())
+    assert (st.records, st.unknown) == (30, 0)
+    assert [(e["kind"], e["text"]) for e in _events(cache)] == [("user_msg", "a"), ("tool_call", "x")]
+    assert _stats_check(cache) == (0, "")
+
+def test_truly_unknown_records_still_make_run_incomplete(cache, src, tmp_path):
+    _cc(tmp_path / "cc", "s1.jsonl", _session_with_request_log([{"type": "brand-new-thing", "sessionId": "s1"}] * 2))
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor())
+    assert (st.records, st.unknown) == (32, 2)
+    assert _stats_check(cache) == (3, "unknown record ratio 6.2%")
+
+# --- call-started 는 읽지 않는다: 수집 커서가 assistant tool_use 와 그 시작 표지 사이에 걸려도 호출당 tool_call 1건 ---
+def _call(sid, day, sec, tid, started=False):
+    ts, cmd = f"2026-10-{day}T00:00:0{sec}Z", f"cmd-{sid}-{tid}"
+    if started:
+        return {"type": "call-started", "sessionId": sid, "timestamp": ts, "toolUseId": f"{sid}-{tid}", "name": "Bash",
+                "input": {"command": cmd}}
+    return {"type": "assistant", "sessionId": sid, "timestamp": ts, "cwd": "/w", "message": {"content": [
+        {"type": "tool_use", "id": f"{sid}-{tid}", "name": "Bash", "input": {"command": cmd}}]}}
+
+def _corrected_session(sid, day, order):
+    """호출 a, 호출 b, 정정 발화. order 는 b 의 두 레코드(assistant tool_use·call-started)가 적힌 순서다."""
+    b = {"use_first": [_call(sid, day, 1, "b"), _call(sid, day, 2, "b", started=True)],
+         "started_first": [_call(sid, day, 1, "b", started=True), _call(sid, day, 2, "b")],
+         "started_only": [_call(sid, day, 1, "b", started=True)]}[order]
+    fix = {**_u("다시는 지우지 마", sid), "timestamp": f"2026-10-{day}T00:00:03Z"}
+    return [_call(sid, day, 0, "a")] + b + [fix]
+
+def _collect_then_detect(cache, src, tmp_path, order, split):
+    """두 세션(정정 신호 문턱)을 수집해 (tool_call 요약, 정정 신호의 직전 맥락)을 낸다.
+    split 이면 레코드 둘(호출 a 와 b 의 첫 레코드)까지 먼저 수집하고, 나머지를 덧붙여 한 번 더 수집한다."""
+    from datetime import datetime, timezone
+    from hc.config import load_config
+    from hc.detect import detect_corrections, load_events
+    now = datetime(2026, 10, 3, tzinfo=timezone.utc).timestamp()
+    sessions = {sid: _corrected_session(sid, day, order) for sid, day in (("s1", "01"), ("s2", "02"))}
+    done = 0
+    for cut in ([2, None] if split else [None]):
+        for sid, recs in sessions.items():
+            _cc(tmp_path / "cc", f"{sid}.jsonl", recs[done:cut])
+        collect(7, include_codex=True, sources=src, redactor=FakeRedactor(), now=now)
+        done = cut
+    events = load_events(7, now)
+    return sorted(e.text for e in events if e.kind == "tool_call"), detect_corrections(events, load_config())[0].context
+
+@pytest.mark.parametrize("split", [True, False], ids=["two_collects", "one_collect"])
+@pytest.mark.parametrize("order", ["use_first", "started_first"])
+def test_call_pair_is_one_tool_call_and_keeps_correction_context(cache, src, tmp_path, order, split):
+    calls, context = _collect_then_detect(cache, src, tmp_path, order, split)
+    assert context == ["Bash: cmd-s2-b", "Bash: cmd-s2-a", "Bash: cmd-s1-b"]          # 정정 직전 두 호출은 a·b 다
+    assert calls == ["cmd-s1-a", "cmd-s1-b", "cmd-s2-a", "cmd-s2-b"]                 # 호출당 1건
+
+@pytest.mark.parametrize("split", [True, False], ids=["two_collects", "one_collect"])
+def test_call_started_without_tool_use_is_not_a_tool_call(cache, src, tmp_path, split):
+    # 정해 둔 동작: assistant tool_use 가 끝내 없는 시작 표지는 tool_call 이 되지 않는다(맥락에도 없다)
+    calls, context = _collect_then_detect(cache, src, tmp_path, "started_only", split)
+    assert calls == ["cmd-s1-a", "cmd-s2-a"]
+    assert context == ["Bash: cmd-s2-a", "Bash: cmd-s1-a"]
+
+# --- 배열 꼴로 적힌 정정 발화(text 블록, 이미지 혼합)도 수집 → 이벤트 읽기 → 정정 탐지까지 이어진다 ---
+def test_array_form_correction_becomes_a_signal(cache, src, tmp_path):
+    from datetime import datetime, timezone
+    from hc.config import load_config
+    from hc.detect import detect_corrections, load_events
+    now = datetime(2026, 10, 3, tzinfo=timezone.utc).timestamp()
+    said = {"type": "text", "text": "다시는 지우지 마"}
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    for sid, day, blocks in (("s1", "01", [said]), ("s2", "02", [image, said])):
+        fix = {**_u(blocks, sid), "timestamp": f"2026-10-{day}T00:00:03Z"}
+        _cc(tmp_path / "cc", f"{sid}.jsonl", [_call(sid, day, 0, "a"), fix])
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor(), now=now)
+    assert (st.records, st.unknown, st.malformed, st.events["claude"]) == (4, 0, 0, 4)
+    sigs = detect_corrections(load_events(7, now), load_config())
+    assert [(s.type, s.sessions, s.count, s.samples) for s in sigs] == [("correction", ["s1", "s2"], 2, ["다시는 지우지 마"])]
+    assert sigs[0].context == ["Bash: cmd-s2-a", "Bash: cmd-s1-a"]
+
 # --- 도구 이름(tool)도 같은 가림기를 거친다 ---
 _GHP = "ghp_" + "Zx9" * 8   # 테스트용 가짜 토큰
 
