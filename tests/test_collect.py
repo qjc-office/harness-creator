@@ -262,6 +262,36 @@ def test_malformed_summed_across_files(cache, src, tmp_path):
             fh.write("{bad\n[]\n")
     assert collect(7, include_codex=True, sources=src, redactor=FakeRedactor()).malformed == 4
 
+# --- CLI 요청·흐름 기록은 모르는 레코드 비율에 들지 않는다. 진짜 모르는 꼴은 러너 판정(stats-check)에서 계속 불완전이다 ---
+_REQ_TYPES = ("api-request", "api-request-blob", "api-request-route", "api-request-shape", "data-flow-records",
+              "data-flow-incomplete", "derived-from", "session-owner", "tools-used")
+
+def _stats_check(cache):
+    import pathlib, subprocess, sys
+    cli = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "cli.py"
+    r = subprocess.run([sys.executable, str(cli), "stats-check"], capture_output=True, text=True,
+                       env={"HC_DATA_DIR": str(cache), "PATH": "/usr/bin:/bin", "HOME": str(cache.parent)})
+    return r.returncode, r.stdout.strip()
+
+def _session_with_request_log(extra):
+    started = {"type": "call-started", "sessionId": "s1", "timestamp": "t", "toolUseId": "a", "name": "Bash",
+               "input": {"command": "x"}}
+    return ([_u("a"), _tool_use("a", "Bash"), started]
+            + [{"type": t, "sessionId": "s1"} for t in _REQ_TYPES] * 3 + extra)
+
+def test_request_log_records_keep_run_complete(cache, src, tmp_path):
+    _cc(tmp_path / "cc", "s1.jsonl", _session_with_request_log([]))
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor())
+    assert (st.records, st.unknown) == (30, 0)
+    assert [(e["kind"], e["text"]) for e in _events(cache)] == [("user_msg", "a"), ("tool_call", "x")]
+    assert _stats_check(cache) == (0, "")
+
+def test_truly_unknown_records_still_make_run_incomplete(cache, src, tmp_path):
+    _cc(tmp_path / "cc", "s1.jsonl", _session_with_request_log([{"type": "brand-new-thing", "sessionId": "s1"}] * 2))
+    st = collect(7, include_codex=True, sources=src, redactor=FakeRedactor())
+    assert (st.records, st.unknown) == (32, 2)
+    assert _stats_check(cache) == (3, "unknown record ratio 6.2%")
+
 # --- 도구 이름(tool)도 같은 가림기를 거친다 ---
 _GHP = "ghp_" + "Zx9" * 8   # 테스트용 가짜 토큰
 
